@@ -3,13 +3,12 @@
 A phone-friendly web app to share group trip expenses.
 
 ## Open it
-It needs an internet connection. Serve the folder from this computer and open it in a browser. Nothing to install for the app itself.
+Go to https://split-with-friends-mu.vercel.app on a phone or computer. It needs an internet connection. Nothing to install.
 
 ## What works now
 Create a trip, share its link, pick your name, add friends, add, edit and delete expenses, see balances and "who pays whom", mark as paid and undo, delete a trip. Trips are saved online (Supabase), and friends' changes appear within a few seconds.
 
 ## Not yet
-- A public web address: the link only works where the app is running.
 - UPI ID, QR code and "Pay" button.
 
 ## Privacy
