@@ -159,3 +159,9 @@ label.field, .field-label { display: block; font-weight: 600; margin: 16px 0 6px
 .pay .grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .pay .money { font-size: 20px; }
 .pay .money.good { color: var(--success); }
+
+/* Online version */
+.row .btn.plum { min-height: 44px; font-size: 14px; flex: none; }
+.note { margin: -8px 0 12px; }
+.saving button, .saving .btn { opacity: .6; pointer-events: none; }
+.saving .dock .btn { opacity: .6; }

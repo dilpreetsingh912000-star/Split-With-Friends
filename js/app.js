@@ -2,10 +2,17 @@
 (() => {
   const app = document.getElementById('app');
   const MAX_AMOUNT = 10000000;
+  const REFRESH_MS = 4000;
+
+  const skippedWho = new Set(); // trips where the person chose not to pick a name yet
+  let screen = 0;       // goes up on every new screen, so a slow answer cannot overwrite a newer one
+  let busy = false;     // true while something is being saved
+  let live = null;      // the screen that refreshes itself: { code, seen, draw }
 
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const rupees = (n) => '₹' + Math.abs(n).toLocaleString('en-IN');
   const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+  const $ = (id) => document.getElementById(id);
 
   const icon = (d) => `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${d}"/></svg>`;
   const ICONS = {
@@ -16,6 +23,8 @@
     check: 'M5 12l5 5L19 7',
     close: 'M6 6l12 12M18 6L6 18',
     trips: 'M9 6V4h6v2M4 8h16v12H4z',
+    share: 'M12 15V3M8 7l4-4 4 4M5 12v8h14v-8',
+    offline: 'M3 3l18 18M2 9a15 15 0 0 1 5-3M11 5a15 15 0 0 1 11 4M6 13a9 9 0 0 1 4-2.500M15 11a9 9 0 0 1 3 2M10 17a3 3 0 0 1 4 0M12 20h.010',
     receipt: 'M6 3h12v18l-3-2-3 2-3-2-3 2zM9 8h6M9 12h6',
     food: 'M5 8h11v5a5 5 0 0 1-5 5h-1a5 5 0 0 1-5-5zM16 9h2a2.500 2.500 0 0 1 0 5h-2M5 21h12',
     stay: 'M3 20V9l7-5 7 5v11M17 12h4v8M2 20h20M8 20v-5h4v5',
@@ -34,11 +43,11 @@
 
   const nameOf = (trip, id) => trip.friends.find((f) => f.id === id).name;
   const label = (trip, id) => esc(nameOf(trip, id)) + (id === trip.me ? ' (You)' : '');
+  const initial = (name) => esc(Array.from(name)[0].toUpperCase());
 
   function avatar(trip, id, extra = '') {
     const i = trip.friends.findIndex((f) => f.id === id);
-    const initial = Array.from(nameOf(trip, id))[0].toUpperCase();
-    return `<span class="avatar c${i % 6} ${extra}" aria-hidden="true">${esc(initial)}</span>`;
+    return `<span class="avatar c${i % 6} ${extra}" aria-hidden="true">${initial(nameOf(trip, id))}</span>`;
   }
 
   function header(over, title, back) {
@@ -53,18 +62,7 @@
     app.innerHTML = html + (dock ? `<div class="dock">${dock}</div>` : '');
   }
 
-  const go = (hash) => { location.hash = hash; };
-
-  // Returns false (and tells the person) if the browser could not save.
-  function save(trip) {
-    try {
-      Store.save(trip);
-      return true;
-    } catch (e) {
-      alert('Could not save. Your browser storage may be full or turned off.');
-      return false;
-    }
-  }
+  const go = (hash) => location.replace(hash);
 
   // Why a name cannot be used, or '' if it is fine.
   function nameProblem(name, taken) {
@@ -73,21 +71,37 @@
     return '';
   }
 
+  // Runs one save at a time and tells the person if it did not work.
+  async function act(work) {
+    if (busy) return;
+    busy = true;
+    app.classList.add('saving');
+    try {
+      await work();
+    } catch (e) {
+      alert(e.code === '23505' ? 'That name is already in the group.'
+        : e.code === '23503' ? 'This friend is part of an expense or payment.'
+        : e.message);
+    } finally {
+      busy = false;
+      app.classList.remove('saving');
+    }
+  }
+
   /* My trips */
-  function homeScreen() {
-    const trips = Store.all();
+  function homeScreen(trips) {
     const add = `<a class="btn with-icon" href="#/new"><span class="badge">${icon(ICONS.plus)}</span>New trip${icon(ICONS.next)}</a>`;
     if (!trips.length) {
       show(`${header('Split with friends', 'My trips')}
         <div class="message"><div class="icon">${icon(ICONS.trips)}</div>
-          <h2>No trips yet</h2><p>Create a trip, add your friends and start splitting.</p>${add}</div>`);
+          <h2>No trips yet</h2><p>Create a trip, or open a link a friend sent you.</p>${add}</div>`);
       return;
     }
-    const rows = trips.map((t) => `<a class="row" href="#/trip/${t.id}">
+    const rows = trips.map((t) => `<a class="row" href="#/trip/${esc(t.id)}">
         <span class="avatar">${icon(ICONS.trips)}</span>
         <span class="grow"><span class="title">${esc(t.name)}</span>
-          <span class="small muted">${plural(t.friends.length, 'friend')} · ${plural(t.expenses.length, 'expense')}</span></span>
-        <span class="money">${rupees(Calc.summary(t).total)}</span></a>`).join('');
+          <span class="small muted">${plural(t.friends, 'friend')} · ${plural(t.expenses, 'expense')}</span></span>
+        <span class="money">${rupees(t.total)}</span></a>`).join('');
     show(`${header('Split with friends', 'My trips')}<div class="stack">${rows}</div>`, add);
   }
 
@@ -111,14 +125,13 @@
       </form>`,
       `<button class="btn" form="trip-form">Create trip ${icon(ICONS.arrow)}</button>`);
 
-    const $ = (id) => document.getElementById(id);
     const fail = (msg) => { $('error').textContent = msg; if (msg) $('error').scrollIntoView({ block: 'center' }); };
     const me = () => $('my-name').value.trim();
 
     function drawList() {
       $('count').textContent = `${friends.length + 1} in group`;
       $('list').innerHTML = friends.map((n, i) => `<div class="row">
-        <span class="avatar c${(i + 1) % 6}" aria-hidden="true">${esc(Array.from(n)[0].toUpperCase())}</span>
+        <span class="avatar c${(i + 1) % 6}" aria-hidden="true">${initial(n)}</span>
         <span class="grow"><span class="title">${esc(n)}</span></span>
         <button type="button" class="round" data-remove="${i}" aria-label="Remove ${esc(n)}">${icon(ICONS.close)}</button></div>`).join('');
     }
@@ -150,47 +163,102 @@
       if ($('friend-name').value.trim() && !addFriend()) return;
       if (!friends.length) return fail('Add at least one friend.');
       if (friends.some((n) => n.toLowerCase() === me().toLowerCase())) return fail(`${me()} is in the list twice.`);
-      const people = [me(), ...friends].map((n) => ({ id: Store.newId(), name: n }));
-      const trip = { id: Store.newId(), name, me: people[0].id, createdAt: Date.now(), friends: people, expenses: [], payments: [] };
-      if (save(trip)) location.replace('#/trip/' + trip.id);
+      act(async () => {
+        const code = await Store.createTrip(name, [me(), ...friends]);
+        go('#/trip/' + code);
+      });
     };
     drawList();
   }
 
+  /* That's me */
+  function whoScreen(trip) {
+    const rows = trip.friends.map((f) => `<div class="row">${avatar(trip, f.id)}
+        <span class="grow"><span class="title">${esc(f.name)}</span></span>
+        ${f.picked ? '<span class="pill">Taken</span>' : `<button class="btn plum" data-pick="${f.id}">That's me</button>`}</div>`).join('');
+
+    show(`${header(trip.name, 'Who are you?', '#/')}
+      <p class="muted" style="margin-bottom:16px">Pick your name so the app can show what you owe.</p>
+      <div class="stack">${rows}</div>
+      <form class="inline" id="join-form" style="margin-top:16px">
+        <input class="input" id="new-friend" maxlength="24" placeholder="Not listed? Type your name" aria-label="Your name" autocomplete="off">
+        <button class="btn plum">Join</button></form>
+      <p class="error" id="error" role="alert"></p>
+      <button class="btn outline" id="skip" style="margin-top:8px">Skip for now</button>`);
+
+    const done = () => go('#/trip/' + trip.id);
+    app.querySelectorAll('[data-pick]').forEach((b) => {
+      b.onclick = () => act(async () => {
+        await Store.pickName(b.dataset.pick);
+        if (location.hash.endsWith('/who')) done(); else render();
+      });
+    });
+    $('join-form').onsubmit = (e) => {
+      e.preventDefault();
+      const name = $('new-friend').value.trim();
+      const problem = nameProblem(name, trip.friends.map((f) => f.name));
+      if (problem) { $('error').textContent = problem; return; }
+      act(async () => {
+        await Store.pickName(await Store.addFriend(trip.id, name));
+        if (location.hash.endsWith('/who')) done(); else render();
+      });
+    };
+    $('skip').onclick = () => {
+      skippedWho.add(trip.id);
+      if (location.hash.endsWith('/who')) done(); else render();
+    };
+  }
+
   /* Trip home */
   function tripScreen(trip) {
+    if (!trip.me && !skippedWho.has(trip.id)) return whoScreen(trip);
     const { balance, paid, total } = Calc.summary(trip);
     const base = '#/trip/' + trip.id;
     const empty = !trip.expenses.length;
     const addButton = `<a class="btn with-icon" href="${base}/add"><span class="badge">${icon(ICONS.plus)}</span>Add expense${icon(ICONS.next)}</a>`;
 
     const top = `<header class="top">
-        ${avatar(trip, trip.me)}
+        ${trip.me ? avatar(trip, trip.me) : ''}
         <div class="grow"><p class="small muted">Split with friends</p><h1>${esc(trip.name)}</h1></div>
+        <button class="round" id="share" aria-label="Share trip link">${icon(ICONS.share)}</button>
         <a class="round" href="#/" aria-label="My trips">${icon(ICONS.trips)}</a>
-      </header>`;
+      </header>
+      <p class="small muted note" id="share-note" role="status">Anyone with this trip's link can see it and add to it.</p>`;
 
-    const mine = balance[trip.me];
+    const mine = trip.me ? balance[trip.me] : 0;
+    const net = empty || !trip.me ? '' : `<section class="hero dark"><p class="small">Your net</p>
+          <p class="money mid ${mine > 0 ? 'plus' : mine < 0 ? 'minus' : ''}">${mine > 0 ? '+' : mine < 0 ? '−' : ''}${rupees(mine)}</p>
+          <p class="small">${mine > 0 ? 'You are owed' : mine < 0 ? 'You owe' : 'All settled'}</p></section>`;
     const hero = `<div class="heroes">
         <section class="hero"><p class="small">Total spent</p><p class="money big">${rupees(total)}</p>
           <p class="small">${plural(trip.friends.length, 'friend')} · ${empty ? 'Ready to split' : plural(trip.expenses.length, 'expense')}</p>
           ${empty ? `<div class="faces">${trip.friends.map((f) => avatar(trip, f.id, 'small-av')).join('')}</div>` : ''}
-        </section>
-        ${empty ? '' : `<section class="hero dark"><p class="small">Your net</p>
-          <p class="money mid ${mine > 0 ? 'plus' : mine < 0 ? 'minus' : ''}">${mine > 0 ? '+' : mine < 0 ? '−' : ''}${rupees(mine)}</p>
-          <p class="small">${mine > 0 ? 'You are owed' : mine < 0 ? 'You owe' : 'All settled'}</p></section>`}
-      </div>`;
+        </section>${net}
+      </div>
+      ${trip.me ? '' : `<a class="btn outline" href="${base}/who" style="margin-top:12px">Pick your name</a>`}`;
 
     const addFriendRow = `<form class="inline" id="friend-form" style="margin-top:12px">
         <input class="input" id="new-friend" maxlength="24" placeholder="Add another friend" aria-label="Add another friend" autocomplete="off">
         <button class="btn plum">Add</button></form>
       <p class="error" id="error" role="alert"></p>`;
 
+    // Only the creator can free a name, remove an unused friend or delete the trip.
+    const used = new Set([
+      ...trip.expenses.flatMap((x) => [x.paidBy, ...x.split]),
+      ...trip.payments.flatMap((p) => [p.from, p.to]),
+    ]);
+    const manage = !trip.isCreator ? '' : `<div class="section-head"><h2>Manage trip</h2></div>
+      <div class="stack">${trip.friends.filter((f) => f.id !== trip.me && (f.picked || !used.has(f.id))).map((f) => `<div class="row">
+        <span class="grow"><span class="title">${esc(f.name)}</span></span>
+        ${f.picked ? `<button class="link" data-free="${f.id}">Free name</button>` : ''}
+        ${used.has(f.id) ? '' : `<button class="link" data-remove="${f.id}">Remove</button>`}</div>`).join('')}
+        <button class="btn outline danger" id="delete-trip">Delete trip</button></div>`;
+
     if (empty) {
       show(`${top}${hero}
         <div class="message"><div class="icon">${icon(ICONS.receipt)}</div>
           <h2>No expenses yet</h2><p>Add your first cab, meal, or hotel booking to start splitting with friends.</p>${addButton}</div>
-        <div class="section-head"><h2>Friends</h2></div>${addFriendRow}`);
+        <div class="section-head"><h2>Friends</h2></div>${addFriendRow}${manage}`);
     } else {
       const balances = trip.friends.map((f) => {
         const v = balance[f.id];
@@ -199,11 +267,15 @@
           <span class="small muted">Paid ${rupees(paid[f.id])}</span></span>${pill}</div>`;
       }).join('');
 
-      const expenses = [...trip.expenses].reverse().map((x) => `<a class="row" href="${base}/edit/${x.id}">
+      const expenses = [...trip.expenses].reverse().map((x) => {
+        const canEdit = x.mine || trip.isCreator;
+        const tag = canEdit ? 'a' : 'div';
+        return `<${tag} class="row" ${canEdit ? `href="${base}/edit/${x.id}"` : ''}>
           <span class="avatar">${icon(expenseIcon(x.title))}</span>
           <span class="grow"><span class="title">${esc(x.title)}</span>
             <span class="small muted">Paid by ${esc(nameOf(trip, x.paidBy))} · Split ${x.split.length === 1 ? '1 way' : x.split.length + ' ways'}</span></span>
-          <span class="money">${rupees(x.amount)}</span></a>`).join('');
+          <span class="money">${rupees(x.amount)}</span></${tag}>`;
+      }).join('');
 
       const day = (t) => new Date(t).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
       const first = day(trip.expenses[0].date);
@@ -213,17 +285,54 @@
         <div class="section-head"><h2>Balances</h2><a class="link" href="${base}/settle">Settle up</a></div>
         <div class="stack">${balances}</div>${addFriendRow}
         <div class="section-head"><h2>Expenses</h2><span class="small muted">${first === last ? first : first + ' – ' + last}</span></div>
-        <div class="stack">${expenses}</div>`, addButton);
+        <div class="stack">${expenses}</div>${manage}`, addButton);
     }
 
-    document.getElementById('friend-form').onsubmit = (e) => {
+    $('share').onclick = () => share(trip);
+    $('friend-form').onsubmit = (e) => {
       e.preventDefault();
-      const name = document.getElementById('new-friend').value.trim();
+      const name = $('new-friend').value.trim();
       const problem = nameProblem(name, trip.friends.map((f) => f.name));
-      if (problem) { document.getElementById('error').textContent = problem; return; }
-      trip.friends.push({ id: Store.newId(), name });
-      if (save(trip)) render();
+      if (problem) { $('error').textContent = problem; return; }
+      act(async () => {
+        await Store.addFriend(trip.id, name);
+        $('new-friend').value = '';
+        render();
+      });
     };
+    app.querySelectorAll('[data-free]').forEach((b) => {
+      b.onclick = () => {
+        if (!confirm(`Free the name "${nameOf(trip, b.dataset.free)}" so it can be picked again? Its UPI ID is removed too.`)) return;
+        act(async () => { await Store.freeName(b.dataset.free); render(); });
+      };
+    });
+    app.querySelectorAll('[data-remove]').forEach((b) => {
+      b.onclick = () => {
+        if (!confirm(`Remove ${nameOf(trip, b.dataset.remove)} from this trip?`)) return;
+        act(async () => { await Store.removeFriend(b.dataset.remove); render(); });
+      };
+    });
+    if ($('delete-trip')) {
+      $('delete-trip').onclick = () => {
+        if (!confirm(`Are you sure? "${trip.name}" and all its expenses will be deleted for everyone.`)) return;
+        act(async () => { await Store.deleteTrip(trip.id); go('#/'); });
+      };
+    }
+  }
+
+  async function share(trip) {
+    const link = location.href.split('#')[0] + '#/trip/' + trip.id;
+    // Phones get their share menu (WhatsApp and so on); computers copy the link.
+    if (navigator.share && matchMedia('(pointer: coarse)').matches) {
+      try { await navigator.share({ title: trip.name, url: link }); } catch (e) { /* closed by the person */ }
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(link);
+      $('share-note').textContent = 'Link copied. Anyone who has it can see and add to this trip.';
+    } catch (e) {
+      prompt('Copy this trip link:', link);
+    }
   }
 
   /* Add or edit an expense */
@@ -253,10 +362,10 @@
       </form>`,
       `<button class="btn" form="expense-form">${icon(ICONS.check)} Save expense</button>`);
 
-    const form = document.getElementById('expense-form');
+    const form = $('expense-form');
     const chosen = () => [...form.querySelectorAll('input[name=split]:checked')].map((i) => i.value);
     const amount = () => {
-      const text = document.getElementById('amount').value.replace(/[,\s]/g, '');
+      const text = $('amount').value.replace(/[,\s]/g, '');
       return /^\d+$/.test(text) ? Number(text) : NaN;
     };
 
@@ -272,42 +381,38 @@
       } else if (ids.length) {
         text = ids.length === 1 ? '1 person' : `${ids.length} people`;
       }
-      document.getElementById('each').textContent = text;
+      $('each').textContent = text;
     }
 
     form.oninput = () => {
-      document.getElementById('error').textContent = '';
+      $('error').textContent = '';
       drawEach();
     };
     form.onsubmit = (e) => {
       e.preventDefault();
       const fail = (msg) => {
-        const box = document.getElementById('error');
-        box.textContent = msg;
-        box.scrollIntoView({ block: 'center' });
+        $('error').textContent = msg;
+        $('error').scrollIntoView({ block: 'center' });
       };
-      const title = document.getElementById('title').value.trim();
+      const title = $('title').value.trim();
       const n = amount();
+      const payer = form.querySelector('input[name=payer]:checked');
       if (!title) return fail('Say what it was for.');
       if (!(n > 0)) return fail('Enter the amount in whole rupees, like 450.');
       if (n > MAX_AMOUNT) return fail(`The most you can enter is ${rupees(MAX_AMOUNT)}.`);
+      if (!payer) return fail('Choose who paid.');
       if (!chosen().length) return fail('Choose at least one person to split between.');
-      const entry = {
-        id: expense ? expense.id : Store.newId(),
-        date: expense ? expense.date : Date.now(),
-        turn, title, amount: n,
-        paidBy: form.querySelector('input[name=payer]:checked').value,
-        split: chosen(),
-      };
-      if (expense) trip.expenses[trip.expenses.findIndex((x) => x.id === expense.id)] = entry;
-      else trip.expenses.push(entry);
-      if (save(trip)) location.replace(base);
+      const entry = { turn, title, amount: n, paidBy: payer.value, split: chosen() };
+      act(async () => {
+        if (expense) await Store.editExpense(expense.id, entry);
+        else await Store.addExpense(trip.id, entry);
+        go(base);
+      });
     };
     if (expense) {
-      document.getElementById('delete').onclick = () => {
+      $('delete').onclick = () => {
         if (!confirm(`Delete "${expense.title}"?`)) return;
-        trip.expenses = trip.expenses.filter((x) => x.id !== expense.id);
-        if (save(trip)) location.replace(base);
+        act(async () => { await Store.deleteExpense(expense.id); go(base); });
       };
     }
     drawEach();
@@ -319,62 +424,113 @@
     const toClear = list.reduce((sum, p) => sum + p.amount, 0);
     const summaryCard = `<section class="hero"><p class="small">${list.length ? `${plural(list.length, 'transfer')} ${list.length === 1 ? 'settles' : 'settle'} all` : 'Nothing to pay'}</p>
       <p class="money mid">${list.length ? rupees(toClear) + ' to clear' : 'All settled'}</p></section>`;
+    // Only the person receiving the money, or the trip creator, can mark it.
+    const canMark = (to) => trip.isCreator || to === trip.me;
 
     const cards = list.map((p, i) => `<div class="pay">
         <div class="line">${avatar(trip, p.from)}${icon(ICONS.arrow)}${avatar(trip, p.to)}
           <span class="grow"><h2>${esc(nameOf(trip, p.from))} pays ${esc(nameOf(trip, p.to))}</h2>
             <span class="small muted">${p.to === trip.me ? 'You receive' : p.from === trip.me ? 'You pay' : 'Group transfer'}</span></span>
           <span class="money ${p.to === trip.me ? 'good' : ''}">${rupees(p.amount)}</span></div>
-        <button class="btn soft" data-pay="${i}">Mark as paid</button></div>`).join('');
+        ${canMark(p.to) ? `<button class="btn soft" data-pay="${i}">Mark as paid</button>`
+          : `<p class="small muted">${esc(nameOf(trip, p.to))} or the trip creator marks this as paid.</p>`}</div>`).join('');
 
     const done = [...trip.payments].reverse().map((p) => `<div class="row">
         <span class="grow"><span class="title">${esc(nameOf(trip, p.from))} paid ${esc(nameOf(trip, p.to))}</span>
           <span class="small muted">${rupees(p.amount)}</span></span>
-        <button class="link" data-undo="${p.id}">Undo</button></div>`).join('');
+        ${canMark(p.to) ? `<button class="link" data-undo="${p.id}">Undo</button>` : ''}</div>`).join('');
 
     show(`${header(trip.name, 'Settle up', '#/trip/' + trip.id)}${summaryCard}
       ${list.length ? `<div class="section-head"><h2>Who pays whom</h2></div><div class="stack">${cards}</div>` : ''}
       ${done ? `<div class="section-head"><h2>Paid</h2></div><div class="stack">${done}</div>` : ''}`);
 
     app.querySelectorAll('[data-pay]').forEach((b) => {
-      b.onclick = () => {
-        trip.payments.push({ id: Store.newId(), date: Date.now(), ...list[Number(b.dataset.pay)] });
-        if (save(trip)) render();
-      };
+      b.onclick = () => act(async () => { await Store.markPaid(trip.id, list[Number(b.dataset.pay)]); render(); });
     });
     app.querySelectorAll('[data-undo]').forEach((b) => {
-      b.onclick = () => {
-        trip.payments = trip.payments.filter((p) => p.id !== b.dataset.undo);
-        if (save(trip)) render();
-      };
+      b.onclick = () => act(async () => { await Store.undoPaid(b.dataset.undo); render(); });
     });
   }
 
+  /* Problems */
   function notFoundScreen() {
     show(`${header('Split with friends', '', '#/')}
       <div class="message"><div class="icon bad">${icon(ICONS.close)}</div>
-        <h1>Trip not found</h1><p>This trip is not saved in this browser. For now, trips stay on the device where they were made.</p>
+        <h1>Trip not found</h1><p>Check the link with whoever shared it. The trip may have been deleted.</p>
         <a class="btn" href="#/">Back to my trips</a></div>`);
   }
 
-  function render() {
-    const [page, id, action, expenseId] = location.hash.replace(/^#\/?/, '').split('/');
-    if (!page) return homeScreen();
-    if (page === 'new') return newScreen();
-    const trip = page === 'trip' && Store.get(id);
-    if (!trip) return notFoundScreen();
-    if (!action) return tripScreen(trip);
-    if (action === 'add') return expenseScreen(trip);
-    if (action === 'edit') {
-      const expense = trip.expenses.find((x) => x.id === expenseId);
-      return expense ? expenseScreen(trip, expense) : go('#/trip/' + trip.id);
-    }
-    if (action === 'settle') return settleScreen(trip);
-    return notFoundScreen();
+  function offlineScreen(error) {
+    show(`${header('Split with friends', '')}
+      <div class="message"><div class="icon bad">${icon(ICONS.offline)}</div>
+        <h1>No internet, try again</h1><p>${esc(error.message)} Check your mobile data or Wi-Fi.</p>
+        <button class="btn" id="retry">Try again</button></div>`);
+    $('retry').onclick = () => render();
   }
 
-  window.addEventListener('hashchange', () => { render(); window.scrollTo(0, 0); });
-  // Keep two open tabs in step. Forms are left alone so typing is not lost.
-  window.addEventListener('storage', () => { if (!app.querySelector('#trip-form, #expense-form')) render(); });
+  // Draws a trip screen and remembers it, so friends' changes can be picked up.
+  function watch(trip, draw) {
+    live = { code: trip.id, seen: JSON.stringify(trip), draw };
+    draw(trip);
+  }
+
+  async function render() {
+    const mine = ++screen;
+    const [page, code, action, expenseId] = location.hash.replace(/^#\/?/, '').split('/');
+    live = null;
+    if (page === 'new') return newScreen();
+    if (page && page !== 'trip') return notFoundScreen();
+    if (!app.firstChild) show(`${header('Split with friends', '')}<p class="muted">Loading…</p>`);
+
+    try {
+      if (!page) {
+        const trips = await Store.list();
+        if (mine === screen) homeScreen(trips);
+        return;
+      }
+      const trip = await Store.open(code || '');
+      if (mine !== screen) return;
+      if (!trip) return notFoundScreen();
+      const base = '#/trip/' + trip.id;
+      if (!action) return watch(trip, tripScreen);
+      if (action === 'who') return trip.me ? go(base) : watch(trip, whoScreen);
+      if (action === 'settle') return watch(trip, settleScreen);
+      if (action === 'add') return expenseScreen(trip);
+      if (action === 'edit') {
+        const expense = trip.expenses.find((x) => x.id === expenseId);
+        return expense && (expense.mine || trip.isCreator) ? expenseScreen(trip, expense) : go(base);
+      }
+      return notFoundScreen();
+    } catch (e) {
+      if (mine !== screen) return;
+      if (e.kind !== 'offline') console.error(e);
+      offlineScreen(e);
+    }
+  }
+
+  // True while the person is in the middle of typing, so the screen is left alone.
+  const typing = () => [...app.querySelectorAll('input')].some((i) => i === document.activeElement || (i.type === 'text' && i.value));
+
+  async function refresh() {
+    if (!live || busy || document.hidden || typing()) return;
+    const current = live;
+    try {
+      const trip = await Store.open(current.code);
+      if (current !== live || busy || typing()) return;
+      if (!trip) { live = null; return notFoundScreen(); }
+      const seen = JSON.stringify(trip);
+      if (seen === current.seen) return;
+      current.seen = seen;
+      const y = window.scrollY;
+      current.draw(trip);
+      window.scrollTo(0, y);
+    } catch (e) {
+      // No internet for a moment: keep showing what we have.
+    }
+  }
+
+  window.addEventListener('hashchange', () => { window.scrollTo(0, 0); render(); });
+  document.addEventListener('visibilitychange', refresh);
+  setInterval(refresh, REFRESH_MS);
   render();
 })();

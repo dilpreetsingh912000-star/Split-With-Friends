@@ -51,6 +51,7 @@ MVP means the smallest version worth using.
 | Add or change a UPI ID | That person, or the trip creator |
 | Mark as paid, or undo it | The person receiving, or the trip creator |
 | Remove a friend (only if in no expense) | Trip creator |
+| Delete the whole trip, after "Are you sure?" | Trip creator |
 
 The app recognises people by their phone and browser, not by a login. Clearing browser data or changing phones loses that recognition. The trip creator can free a name so it can be picked again. If the creator changes phones, creator rights are lost.
 
@@ -75,6 +76,7 @@ The app recognises people by their phone and browser, not by a login. Clearing b
 - Short "who pays whom" list
 - UPI ID per person, QR code and "Pay" button
 - Mark as paid (full amount), with undo
+- Delete a trip (creator only)
 - Easy to use on a phone
 
 **Nice-to-have**
